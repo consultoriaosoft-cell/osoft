@@ -1,0 +1,2550 @@
+import os
+import json
+import base64
+import uuid
+import csv
+import io
+import math
+import re
+import hashlib
+from datetime import datetime, timezone, timedelta
+
+import boto3
+from botocore.exceptions import ClientError
+
+s3 = boto3.client("s3")
+dynamodb = boto3.resource("dynamodb")
+
+# ============================================================
+# ENV
+# ============================================================
+BUCKET = os.getenv("BUCKET_NAME", "osoft-premium-data")
+PREFIX = os.getenv("PREFIX", "premium/").lstrip("/")
+ADMIN_USER_KEY = os.getenv("ADMIN_USER_KEY", f"{PREFIX}admin/usuario.json")
+TENANTS_INDEX_KEY = os.getenv("TENANTS_INDEX_KEY", f"{PREFIX}admin/tenants_index.json")
+PRESIGN_EXPIRES = int(os.getenv("PRESIGN_EXPIRES", "600"))
+
+_raw_allowed = os.getenv("ALLOWED_ORIGINS", "*").strip()
+ALLOWED_ORIGINS = [o.strip() for o in _raw_allowed.split(",") if o.strip()] or ["*"]
+
+# ============================================================
+# HELPERS GENERALES
+# ============================================================
+def now_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def today_ymd_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def safe_email(email: str) -> str:
+    if not email:
+        raise ValueError("email requerido")
+    e = email.strip().lower()
+    if "/" in e or "\\" in e or ".." in e:
+        raise ValueError("email inválido")
+    return e
+
+def safe_sku(sku: str) -> str:
+    if not sku:
+        raise ValueError("sku requerido")
+    s = sku.strip()
+    s2 = re.sub(r"[^A-Za-z0-9\-\_\.\:]", "", s)
+    if not s2:
+        raise ValueError("sku inválido")
+    return s2
+
+def as_int(x, default=0):
+    try:
+        if x is None or x == "":
+            return default
+        return int(float(x))
+    except Exception:
+        return default
+
+def as_float(x, default=0.0):
+    try:
+        if x is None or x == "":
+            return default
+        return float(x)
+    except Exception:
+        return default
+
+def tenant_base(email: str) -> str:
+    e = safe_email(email)
+    return f"{PREFIX}tenants/{e}/"
+
+def s3_url_for_key(key: str) -> str:
+    return f"https://{BUCKET}.s3.amazonaws.com/{key}"
+
+def get_method(event):
+    m = (event.get("httpMethod") or "").upper()
+    if m:
+        return m
+    rc = event.get("requestContext") or {}
+    http = rc.get("http") or {}
+    return (http.get("method") or "").upper()
+
+def get_path(event):
+    p = event.get("path")
+    if not p:
+        p = event.get("rawPath") or ""
+    if not p:
+        rc = event.get("requestContext") or {}
+        http = rc.get("http") or {}
+        p = http.get("path") or ""
+    if not p.startswith("/"):
+        p = "/" + p
+
+    stage = (event.get("requestContext") or {}).get("stage")
+    if stage and p.startswith(f"/{stage}/"):
+        p = p[len(stage) + 1 :]
+        if not p.startswith("/"):
+            p = "/" + p
+    return p
+
+def get_query(event):
+    q = event.get("queryStringParameters") or {}
+    return q or {}
+
+def get_headers(event):
+    return event.get("headers") or {}
+
+def get_header(event, name: str):
+    h = get_headers(event)
+    for k, v in h.items():
+        if k.lower() == name.lower():
+            return v
+    return None
+
+def _cors_headers(event):
+    h = get_headers(event)
+    origin = h.get("origin") or h.get("Origin") or ""
+    if ALLOWED_ORIGINS == ["*"]:
+        allow_origin = "*"
+    else:
+        allow_origin = origin if origin in ALLOWED_ORIGINS else (ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "*")
+
+    return {
+        "Access-Control-Allow-Origin": allow_origin,
+        "Access-Control-Allow-Headers": "content-type,x-user,x-pass,x-role,x-admin-token,x-tenant-token",
+        "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
+        "Access-Control-Allow-Credentials": "false",
+    }
+
+def resp(event, status: int, body=None, extra_headers=None,
+         content_type="application/json", is_base64=False):
+    headers = {"Content-Type": content_type, **_cors_headers(event)}
+    if extra_headers:
+        headers.update(extra_headers)
+
+    if body is None:
+        payload = ""
+    elif content_type == "application/json":
+        payload = json.dumps(body, ensure_ascii=False)
+    else:
+        payload = body if isinstance(body, str) else body.decode("utf-8", errors="ignore")
+
+    return {
+        "statusCode": status,
+        "headers": headers,
+        "body": payload,
+        "isBase64Encoded": bool(is_base64),
+    }
+
+def parse_json_body(event):
+    b = event.get("body")
+    if not b:
+        return {}
+    if event.get("isBase64Encoded"):
+        b = base64.b64decode(b).decode("utf-8", errors="ignore")
+    b = (b or "").strip()
+    if not b:
+        return {}
+    try:
+        return json.loads(b)
+    except Exception:
+        return {}
+
+def s3_get_json(key: str, default=None):
+    try:
+        r = s3.get_object(Bucket=BUCKET, Key=key)
+        raw = r["Body"].read().decode("utf-8")
+        return json.loads(raw)
+    except ClientError as e:
+        code = (e.response.get("Error") or {}).get("Code", "")
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return default
+        raise
+
+def s3_put_json(key: str, obj, cache_control="no-store"):
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=key,
+        Body=json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"),
+        ContentType="application/json",
+        CacheControl=cache_control,
+    )
+
+def s3_put_bytes(key: str, data: bytes, content_type: str,
+                 cache_control="max-age=31536000"):
+    s3.put_object(
+        Bucket=BUCKET,
+        Key=key,
+        Body=data,
+        ContentType=content_type,
+        CacheControl=cache_control,
+    )
+
+def s3_presign_get(key: str, expires=PRESIGN_EXPIRES):
+    return s3.generate_presigned_url(
+        ClientMethod="get_object",
+        Params={"Bucket": BUCKET, "Key": key},
+        ExpiresIn=int(expires),
+    )
+
+def s3_presign_put(key: str, expires=PRESIGN_EXPIRES, content_type="image/jpeg"):
+    return s3.generate_presigned_url(
+        ClientMethod="put_object",
+        Params={
+            "Bucket": BUCKET,
+            "Key": key,
+            "ContentType": content_type
+        },
+        ExpiresIn=int(expires),
+    )
+
+def ensure_list_container(obj):
+    if not obj:
+        return {"schema_version": 1, "items": [], "updated_at": now_iso()}
+    if isinstance(obj, list):
+        return {"schema_version": 1, "items": obj, "updated_at": now_iso()}
+    if "items" not in obj or not isinstance(obj["items"], list):
+        obj["items"] = []
+    obj.setdefault("schema_version", 1)
+    obj.setdefault("updated_at", now_iso())
+    return obj
+
+def strip_password_fields(d):
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    out.pop("password", None)
+    out.pop("password_hash", None)
+    out.pop("x-pass", None)
+    return out
+
+def parse_iso(ts: str):
+    try:
+        if not ts:
+            return None
+        if ts.endswith("Z"):
+            ts = ts.replace("Z", "+00:00")
+        return datetime.fromisoformat(ts)
+    except Exception:
+        return None
+
+def decode_base64_field(field: str) -> bytes:
+    img = field or ""
+    if "," in img and "base64" in img[:60]:
+        img = img.split(",", 1)[1]
+    return base64.b64decode(img)
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+
+def calculate_margin(price, cost):
+    if not price or price <= 0:
+        return 0
+    if not cost or cost <= 0:
+        return 100
+    return ((price - cost) / price) * 100
+
+# ============================================================
+# AUTH
+# ============================================================
+def load_admin_user():
+    admin = s3_get_json(ADMIN_USER_KEY, default=None)
+    if not admin:
+        # Crear admin por defecto si no existe
+        admin = {
+            "email": "admin@osofpremium.cl",
+            "password": "admin123",
+            "nombre": "Admin OSOFT",
+            "activo": True,
+            "created_at": now_iso(),
+            "last_login": None
+        }
+        s3_put_json(ADMIN_USER_KEY, admin)
+    return admin
+
+def admin_auth_or_401(event, allow_body=False):
+    role = (get_header(event, "x-role") or "").strip().lower()
+    email = (get_header(event, "x-user") or "").strip().lower()
+    passwd = (get_header(event, "x-pass") or "")
+
+    if allow_body and (not email or not passwd):
+        body = parse_json_body(event)
+        email = (body.get("email") or email).strip().lower()
+        passwd = body.get("password") or passwd
+
+    if role != "admin":
+        return None, resp(event, 401, {"ok": False, "error": "Rol inválido (x-role debe ser admin)"})
+
+    admin = load_admin_user()
+    if not admin.get("activo", True):
+        return None, resp(event, 403, {"ok": False, "error": "Admin inactivo"})
+
+    if email != (admin.get("email") or "").strip().lower():
+        return None, resp(event, 401, {"ok": False, "error": "Admin inválido"})
+
+    if passwd != (admin.get("password") or ""):
+        return None, resp(event, 401, {"ok": False, "error": "Contraseña admin incorrecta"})
+
+    admin["last_login"] = now_iso()
+    s3_put_json(ADMIN_USER_KEY, admin)
+    return admin, None
+
+def load_tenant(email: str):
+    e = safe_email(email)
+    tkey = f"{tenant_base(e)}tenant.json"
+    return s3_get_json(tkey, default=None)
+
+def tenant_auth_or_401(event, tenant_email=None, allow_body=False):
+    role = (get_header(event, "x-role") or "").strip().lower()
+    email = (tenant_email or get_header(event, "x-user") or "").strip().lower()
+    passwd = (get_header(event, "x-pass") or "")
+
+    if allow_body and (not email or not passwd):
+        body = parse_json_body(event)
+        email = (body.get("email") or email).strip().lower()
+        passwd = body.get("password") or passwd
+
+    if role != "tenant":
+        return None, resp(event, 401, {"ok": False, "error": "Rol inválido (x-role debe ser tenant)"})
+
+    tenant = load_tenant(email)
+    if not tenant:
+        return None, resp(event, 404, {"ok": False, "error": "Tenant no existe"})
+
+    if tenant.get("estado", "activo") != "activo":
+        return None, resp(event, 403, {"ok": False, "error": "Tenant inactivo"})
+
+    if passwd != (tenant.get("password") or tenant.get("password_hash") or ""):
+        return None, resp(event, 401, {"ok": False, "error": "Contraseña tenant incorrecta"})
+
+    tenant["last_activity_at"] = now_iso()
+    s3_put_json(f"{tenant_base(email)}tenant.json", tenant)
+    return tenant, None
+
+# ============================================================
+# ADMIN INDEX + AUDIT
+# ============================================================
+def tenants_index_load():
+    idx = s3_get_json(TENANTS_INDEX_KEY, default=None)
+    if not idx:
+        idx = {"updated_at": now_iso(), "tenants": []}
+    idx.setdefault("tenants", [])
+    return idx
+
+def tenants_index_save(idx):
+    idx["updated_at"] = now_iso()
+    s3_put_json(TENANTS_INDEX_KEY, idx)
+
+def find_tenant_in_index(idx, email):
+    e = safe_email(email)
+    for i, t in enumerate(idx.get("tenants", [])):
+        if (t.get("email") or "").strip().lower() == e:
+            return i, t
+    return None, None
+
+def key_audit_for_day(day_ymd: str):
+    return f"{PREFIX}admin/audit/{day_ymd}.json"
+
+def write_audit(action: str, actor_email: str, target_email: str = None, details: dict = None):
+    day = today_ymd_utc()
+    k = key_audit_for_day(day)
+    data = ensure_list_container(s3_get_json(k, default=None))
+    data["items"].append({
+        "ts": now_iso(),
+        "action": action,
+        "actor": actor_email,
+        "target": target_email,
+        "details": details or {},
+    })
+    data["updated_at"] = now_iso()
+    s3_put_json(k, data)
+
+def init_tenant_files(email: str, tenant_obj: dict):
+    base = tenant_base(email)
+    s3_put_json(f"{base}tenant.json", tenant_obj)
+
+    defaults = [
+        (f"{base}inventario.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}ventas.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}cierres.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}caja.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}clientes.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}vendedores.json", {"schema_version": 1, "items": [], "updated_at": now_iso()}),
+        (f"{base}kpi_cache.json", {"schema_version": 1, "last_recalc_at": None}),
+        (f"{base}settings.json", {"schema_version": 1, "data": {}}),
+        (f"{base}ia_cache.json", {"schema_version": 1, "data": {}, "updated_at": now_iso()}),
+    ]
+    for k, obj in defaults:
+        if s3_get_json(k, default=None) is None:
+            s3_put_json(k, obj)
+
+# ============================================================
+# DATA LOAD/SAVE
+# ============================================================
+def inv_key(email): return f"{tenant_base(email)}inventario.json"
+def ventas_key(email): return f"{tenant_base(email)}ventas.json"
+def cierres_key(email): return f"{tenant_base(email)}cierres.json"
+def caja_key(email): return f"{tenant_base(email)}caja.json"
+def clientes_key(email): return f"{tenant_base(email)}clientes.json"
+def vendedores_key(email): return f"{tenant_base(email)}vendedores.json"
+def kpi_key(email): return f"{tenant_base(email)}kpi_cache.json"
+def settings_key(email): return f"{tenant_base(email)}settings.json"
+def ia_cache_key(email): return f"{tenant_base(email)}ia_cache.json"
+
+def inv_load(email): return ensure_list_container(s3_get_json(inv_key(email), default=None))
+def inv_save(email, inv): inv["updated_at"] = now_iso(); s3_put_json(inv_key(email), inv)
+
+def ventas_load(email): return ensure_list_container(s3_get_json(ventas_key(email), default=None))
+def ventas_save(email, ventas): ventas["updated_at"] = now_iso(); s3_put_json(ventas_key(email), ventas)
+
+def cierres_load(email): return ensure_list_container(s3_get_json(cierres_key(email), default=None))
+def cierres_save(email, cierres): cierres["updated_at"] = now_iso(); s3_put_json(cierres_key(email), cierres)
+
+def caja_load(email): return ensure_list_container(s3_get_json(caja_key(email), default=None))
+def caja_save(email, caja): caja["updated_at"] = now_iso(); s3_put_json(caja_key(email), caja)
+
+def clientes_load(email): return ensure_list_container(s3_get_json(clientes_key(email), default=None))
+def clientes_save(email, obj): obj["updated_at"] = now_iso(); s3_put_json(clientes_key(email), obj)
+
+def vendedores_load(email): return ensure_list_container(s3_get_json(vendedores_key(email), default=None))
+def vendedores_save(email, obj): obj["updated_at"] = now_iso(); s3_put_json(vendedores_key(email), obj)
+
+def kpi_cache_load(email):
+    obj = s3_get_json(kpi_key(email), default=None)
+    if not obj:
+        obj = {"schema_version": 1, "last_recalc_at": None}
+    return obj
+
+def kpi_cache_save(email, obj):
+    s3_put_json(kpi_key(email), obj)
+
+def settings_load(email):
+    obj = s3_get_json(settings_key(email), default=None)
+    if not obj:
+        obj = {"schema_version": 1, "data": {}}
+    return obj
+
+def settings_save(email, obj):
+    s3_put_json(settings_key(email), obj)
+
+def ia_cache_load(email):
+    obj = s3_get_json(ia_cache_key(email), default=None)
+    if not obj:
+        obj = {"schema_version": 1, "data": {}, "updated_at": now_iso()}
+    return obj
+
+def ia_cache_save(email, obj):
+    obj["updated_at"] = now_iso()
+    s3_put_json(ia_cache_key(email), obj)
+
+# ============================================================
+# IMÁGENES
+# ============================================================
+def detect_image_type(data: bytes):
+    if data.startswith(b"\xff\xd8"):
+        return "image/jpeg", "jpg"
+    if data.startswith(b"\x89PNG"):
+        return "image/png", "png"
+    if data.startswith(b"GIF"):
+        return "image/gif", "gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return "application/octet-stream", "bin"
+
+def save_base64_image_to_key(base64_str: str, abs_key: str):
+    img = base64_str or ""
+    if "," in img and "base64" in img[:60]:
+        img = img.split(",", 1)[1]
+    raw = base64.b64decode(img)
+    ctype, ext = detect_image_type(raw)
+    s3_put_bytes(abs_key, raw, ctype)
+    return ctype, ext
+
+def get_image_url_for_product(email: str, sku: str):
+    """Genera URL de imagen para producto"""
+    base = tenant_base(email)
+    sku_clean = safe_sku(sku)
+    
+    # Probar diferentes extensiones
+    for ext in ["jpg", "jpeg", "png", "gif", "webp"]:
+        key = f"{base}images/products/{sku_clean}.{ext}"
+        try:
+            s3.head_object(Bucket=BUCKET, Key=key)
+            return s3_url_for_key(key)
+        except ClientError:
+            continue
+    
+    # Si no hay imagen, retornar placeholder
+    return None
+
+# ============================================================
+# INVENTARIO
+# ============================================================
+def normalize_producto(prod: dict):
+    sku = safe_sku(prod.get("sku") or "")
+    out = dict(prod)
+
+    out["sku"] = sku
+    out["nombre"] = (out.get("nombre") or "").strip()
+    out["categoria"] = (out.get("categoria") or "").strip()
+    out["marca"] = (out.get("marca") or "").strip()
+    out["unidad"] = (out.get("unidad") or "unidad").strip()
+
+    out["color"] = (out.get("color") or None)
+    if isinstance(out["color"], str) and out["color"].strip() in ("", "-", "null", "none"):
+        out["color"] = None
+
+    out["tamano"] = (out.get("tamano") or out.get("tamaño") or None)
+    if isinstance(out["tamano"], str) and out["tamano"].strip() in ("", "-", "null", "none"):
+        out["tamano"] = None
+
+    out["precio_venta"] = as_float(out.get("precio_venta"), 0)
+    out["precio_compra"] = as_float(out.get("precio_compra") or out.get("costo_compra"), 0)
+    out["stock"] = as_int(out.get("stock"), 0)
+    out["stock_minimo"] = as_int(out.get("stock_minimo"), 0)
+    
+    # Calcular margen
+    if out["precio_venta"] > 0 and out["precio_compra"] > 0:
+        out["margen"] = calculate_margin(out["precio_venta"], out["precio_compra"])
+    else:
+        out["margen"] = 0
+    
+    out["activo"] = str(out.get("activo", "true")).lower() in ("true", "1", "yes", "si", "sí")
+
+    if "imagen_key" in out and (out["imagen_key"] in ("", "-", None)):
+        out["imagen_key"] = None
+
+    return out
+
+def upsert_producto(email: str, producto: dict):
+    inv = inv_load(email)
+    items = inv["items"]
+
+    p = normalize_producto(producto)
+    sku = p["sku"]
+    ts = now_iso()
+
+    idx = None
+    for i, it in enumerate(items):
+        if (it.get("sku") or "").strip() == sku:
+            idx = i
+            break
+
+    if idx is None:
+        p["created_at"] = ts
+        p["updated_at"] = ts
+        items.append(p)
+    else:
+        prev = items[idx]
+        p["created_at"] = prev.get("created_at") or ts
+        p["updated_at"] = ts
+        items[idx] = {**prev, **p}
+
+    inv_save(email, inv)
+    return p
+
+def mark_producto_inactivo(email: str, sku: str):
+    sku = safe_sku(sku)
+    inv = inv_load(email)
+    items = inv["items"]
+    for i, it in enumerate(items):
+        if (it.get("sku") or "").strip() == sku:
+            items[i] = {**it, "activo": False, "updated_at": now_iso()}
+            inv_save(email, inv)
+            return items[i]
+    raise ValueError("Producto no existe")
+
+def get_product_by_sku(email: str, sku: str):
+    inv = inv_load(email)
+    for p in inv["items"]:
+        if (p.get("sku") or "").strip() == sku:
+            return p
+    return None
+
+# ============================================================
+# VENTAS CON DESCUENTOS POR LÍNEA
+# ============================================================
+def register_sale_batch(email: str, sale: dict, tenant_config: dict):
+    inv = inv_load(email)
+    inv_items = inv["items"]
+    inv_by_sku = { (p.get("sku") or "").strip(): p for p in inv_items if (p.get("sku") or "").strip() }
+
+    lineas = sale.get("lineas") or []
+    if not isinstance(lineas, list) or not lineas:
+        raise ValueError("lineas requeridas")
+
+    medio_pago = (sale.get("medio_pago") or "efectivo").strip().lower()
+    vendedor_nombre = sale.get("vendedor_nombre") or sale.get("vendedor") or None
+
+    permite_stock_negativo = bool(tenant_config.get("permite_stock_negativo", False))
+
+    subtotal_total = 0
+    descuento_total = 0
+    costo_total = 0
+    utilidad_total = 0
+    final_lineas = []
+
+    for idx, ln in enumerate(lineas, start=1):
+        sku = safe_sku((ln.get("sku") or "").strip())
+        qty = as_int(ln.get("cantidad") or ln.get("qty"), 1)
+        if qty <= 0:
+            raise ValueError("cantidad inválida")
+
+        prod = inv_by_sku.get(sku)
+        if not prod or not prod.get("activo", True):
+            raise ValueError(f"Producto inválido o inactivo: {sku}")
+
+        stock = as_int(prod.get("stock"), 0)
+        if (stock < qty) and (not permite_stock_negativo):
+            raise ValueError(f"Stock insuficiente para {sku} (stock={stock}, requerido={qty})")
+
+        precio_unitario = as_float(ln.get("precio_unitario"), as_float(prod.get("precio_venta"), 0))
+        costo_unitario = as_float(ln.get("costo_unitario"),
+                       as_float(prod.get("precio_compra"), as_float(prod.get("costo_compra"), 0)))
+        
+        # Descuento por línea
+        descuento_linea = as_float(ln.get("descuento") or ln.get("descuento_linea"), 0)
+        
+        # Calcular subtotal
+        subtotal_sin_descuento = precio_unitario * qty
+        subtotal_con_descuento = max(0, subtotal_sin_descuento - descuento_linea)
+        
+        # Costo de la línea
+        costo_linea = costo_unitario * qty
+        utilidad_linea = max(0, subtotal_con_descuento - costo_linea)
+
+        subtotal_total += subtotal_con_descuento
+        descuento_total += descuento_linea
+        costo_total += costo_linea
+        utilidad_total += utilidad_linea
+
+        final_lineas.append({
+            "linea_id": f"L{idx}",
+            "sku": sku,
+            "nombre": prod.get("nombre"),
+            "color": prod.get("color"),
+            "tamano": prod.get("tamano"),
+            "precio_unitario": precio_unitario,
+            "cantidad": qty,
+            "descuento_linea": descuento_linea,
+            "subtotal_sin_descuento": subtotal_sin_descuento,
+            "subtotal": subtotal_con_descuento,
+            "costo_unitario": costo_unitario,
+            "utilidad_linea": utilidad_linea,
+        })
+
+    # descontar stock
+    for ln in final_lineas:
+        sku = ln["sku"]
+        qty = as_int(ln["cantidad"], 0)
+        inv_by_sku[sku]["stock"] = as_int(inv_by_sku[sku].get("stock"), 0) - qty
+        inv_by_sku[sku]["updated_at"] = now_iso()
+
+    inv_save(email, inv)
+
+    venta_id = sale.get("venta_id") or f"V-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    fecha = now_iso()
+
+    # Descuento general (adicional a descuentos por línea)
+    descuento_general = as_float(sale.get("descuento"), 0)
+    total_final = max(0, subtotal_total - descuento_general)
+    
+    # Total descuento (líneas + general)
+    descuento_total_final = descuento_total + descuento_general
+
+    efectivo_recibido = sale.get("efectivo_recibido")
+    vuelto = sale.get("vuelto")
+    if medio_pago == "efectivo":
+        ef = as_float(efectivo_recibido, 0)
+        if ef and ef >= total_final:
+            vuelto = ef - total_final
+
+    venta_obj = {
+        "venta_id": venta_id,
+        "fecha": fecha,
+        "vendedor_nombre": vendedor_nombre,
+        "medio_pago": medio_pago,
+        "efectivo_recibido": efectivo_recibido,
+        "vuelto": vuelto,
+        "lineas": final_lineas,
+        "totales": {
+            "subtotal": subtotal_total,
+            "descuento_lineas": descuento_total,
+            "descuento_general": descuento_general,
+            "descuento_total": descuento_total_final,
+            "total": total_final,
+            "costo_total": costo_total,
+            "utilidad_estimada": utilidad_total,
+        },
+        "estado": "confirmada",
+        "audit": {
+            "created_by": email,
+            "created_at": fecha,
+            "anulada_at": None,
+        },
+    }
+
+    ventas = ventas_load(email)
+    ventas["items"].append(venta_obj)
+    ventas_save(email, ventas)
+
+    kpi = calc_kpis(email)
+    kpi_cache_save(email, kpi)
+
+    return venta_obj
+
+def find_venta(email: str, venta_id: str):
+    ventas = ventas_load(email)
+    for v in ventas["items"]:
+        if v.get("venta_id") == venta_id:
+            return v
+    return None
+
+def anular_venta(email: str, venta_id: str, motivo: str = ""):
+    ventas = ventas_load(email)
+    inv = inv_load(email)
+    inv_by_sku = { (p.get("sku") or "").strip(): p for p in inv["items"] if (p.get("sku") or "").strip() }
+
+    changed = False
+    for i, v in enumerate(ventas["items"]):
+        if v.get("venta_id") != venta_id:
+            continue
+        if v.get("estado") == "anulada":
+            return v
+
+        for ln in (v.get("lineas") or []):
+            sku = (ln.get("sku") or "").strip()
+            qty = as_int(ln.get("cantidad"), 0)
+            if sku in inv_by_sku:
+                inv_by_sku[sku]["stock"] = as_int(inv_by_sku[sku].get("stock"), 0) + qty
+                inv_by_sku[sku]["updated_at"] = now_iso()
+
+        v["estado"] = "anulada"
+        v.setdefault("audit", {})
+        v["audit"]["anulada_at"] = now_iso()
+        v["audit"]["motivo_anulacion"] = (motivo or "")[:500]
+        ventas["items"][i] = v
+        changed = True
+        break
+
+    if not changed:
+        raise ValueError("Venta no existe")
+
+    inv_save(email, inv)
+    ventas_save(email, ventas)
+
+    kpi = calc_kpis(email)
+    kpi_cache_save(email, kpi)
+
+    return v
+
+# ============================================================
+# KPI + IA MEJORADAS
+# ============================================================
+def calc_kpis(email: str):
+    ventas = ventas_load(email)["items"]
+    inv = inv_load(email)["items"]
+
+    now = datetime.now(timezone.utc)
+    today = now.strftime("%Y-%m-%d")
+    month = now.strftime("%Y-%m")
+
+    total_today = 0
+    boletas_today = 0
+    total_month = 0
+    boletas_month = 0
+    utilidad_month = 0
+    utilidad_today = 0
+
+    hour_bucket = {}
+    weekday_bucket = {}
+    sku_revenue_30d = {}
+    sku_qty_30d = {}
+    sku_qty_7d = {}
+    sku_last_sale = {}
+    medio_pago_stats = {}
+    vendedor_stats = {}
+
+    last_30 = now - timedelta(days=30)
+    last_7 = now - timedelta(days=7)
+
+    for v in ventas:
+        if v.get("estado") and v["estado"] != "confirmada":
+            continue
+
+        dt = parse_iso(v.get("fecha", "")) or now
+        ymd = dt.strftime("%Y-%m-%d")
+        ym = dt.strftime("%Y-%m")
+
+        totales = v.get("totales") or {}
+        total = as_float(totales.get("total"), as_float(v.get("total"), 0))
+        utilidad = as_float(totales.get("utilidad_estimada"), 0)
+        
+        # Medio de pago
+        mp = v.get("medio_pago") or "efectivo"
+        medio_pago_stats[mp] = medio_pago_stats.get(mp, 0) + total
+        
+        # Vendedor
+        vendedor = v.get("vendedor_nombre") or "Sin vendedor"
+        vendedor_stats[vendedor] = vendedor_stats.get(vendedor, 0) + total
+
+        if ymd == today:
+            total_today += total
+            boletas_today += 1
+            utilidad_today += utilidad
+            hour_bucket[dt.hour] = hour_bucket.get(dt.hour, 0) + total
+            weekday_bucket[dt.weekday()] = weekday_bucket.get(dt.weekday(), 0) + total
+
+        if ym == month:
+            total_month += total
+            boletas_month += 1
+            utilidad_month += utilidad
+
+        if dt >= last_30:
+            for ln in (v.get("lineas") or []):
+                sku = (ln.get("sku") or "").strip()
+                if sku:
+                    rev = as_float(ln.get("subtotal"), 0)
+                    qty = as_int(ln.get("cantidad"), 0)
+                    sku_revenue_30d[sku] = sku_revenue_30d.get(sku, 0) + rev
+                    sku_qty_30d[sku] = sku_qty_30d.get(sku, 0) + qty
+
+        if dt >= last_7:
+            for ln in (v.get("lineas") or []):
+                sku = (ln.get("sku") or "").strip()
+                qty = as_int(ln.get("cantidad"), 0)
+                if sku:
+                    sku_qty_7d[sku] = sku_qty_7d.get(sku, 0) + qty
+
+        for ln in (v.get("lineas") or []):
+            sku = (ln.get("sku") or "").strip()
+            if not sku:
+                continue
+            prev = sku_last_sale.get(sku)
+            if (prev is None) or (dt > prev):
+                sku_last_sale[sku] = dt
+
+    ticket_today = int(total_today / boletas_today) if boletas_today else 0
+    ticket_month = int(total_month / boletas_month) if boletas_month else 0
+
+    stock_critico = []
+    stock_bajo = []
+    stock_ok = []
+    
+    for p in inv:
+        if not p.get("activo", True):
+            continue
+        stock = as_int(p.get("stock"), 0)
+        minimo = as_int(p.get("stock_minimo"), 0)
+        
+        if minimo <= 0:
+            stock_ok.append(p)
+            continue
+
+        nivel = "verde"
+        if stock <= minimo:
+            nivel = "rojo"
+        elif stock <= (minimo * 2):
+            nivel = "amarillo"
+        else:
+            nivel = "verde"
+
+        if nivel == "rojo":
+            sku = (p.get("sku") or "").strip()
+            ventas7 = as_int(sku_qty_7d.get(sku, 0), 0)
+            avg_daily = ventas7 / 7 if ventas7 else 0
+            sugerido = int(math.ceil(avg_daily * 14))
+            faltante_min = max(0, minimo - stock)
+            sugerido = max(sugerido, faltante_min + minimo)
+
+            stock_critico.append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "stock": stock,
+                "stock_minimo": minimo,
+                "nivel": nivel,
+                "ventas_7dias": ventas7,
+                "sugerido_comprar": sugerido,
+                "dias_cobertura": int(stock / avg_daily) if avg_daily > 0 else 999,
+            })
+        elif nivel == "amarillo":
+            stock_bajo.append(p)
+        else:
+            stock_ok.append(p)
+
+    slow = []
+    for p in inv:
+        if not p.get("activo", True):
+            continue
+        sku = (p.get("sku") or "").strip()
+        stock = as_int(p.get("stock"), 0)
+        minimo = as_int(p.get("stock_minimo"), 0)
+        last_sale = sku_last_sale.get(sku)
+        dias = 999 if not last_sale else (now - last_sale).days
+        if dias >= 30 and stock > max(5, minimo * 2):
+            valor_inmovilizado = stock * as_float(p.get("precio_compra") or p.get("precio_venta") * 0.7, 0)
+            slow.append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "stock": stock,
+                "dias_sin_venta": dias,
+                "valor_inmovilizado": valor_inmovilizado,
+                "accion_sugerida": "liquidacion" if dias >= 90 else "promo" if dias >= 60 else "descuento",
+            })
+
+    hora_pico = max(hour_bucket.items(), key=lambda x: x[1])[0] if hour_bucket else None
+    dia_fuerte = max(weekday_bucket.items(), key=lambda x: x[1])[0] if weekday_bucket else None
+    weekday_names = ["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"]
+    dia_fuerte_name = weekday_names[dia_fuerte] if dia_fuerte is not None else None
+    
+    # Producto estrella (más vendido por cantidad)
+    producto_estrella = max(sku_qty_30d.items(), key=lambda x: x[1])[0] if sku_qty_30d else None
+    # Producto con más ingresos
+    producto_top_ingresos = max(sku_revenue_30d.items(), key=lambda x: x[1])[0] if sku_revenue_30d else None
+
+    return {
+        "schema_version": 1,
+        "last_recalc_at": now_iso(),
+        "hoy": {
+            "ventas": total_today,
+            "boletas": boletas_today,
+            "ticket_promedio": ticket_today,
+            "utilidad_estimada": utilidad_today,
+        },
+        "mes": {
+            "ventas": total_month,
+            "boletas": boletas_month,
+            "ticket_promedio": ticket_month,
+            "utilidad_estimada": utilidad_month,
+        },
+        "stock_critico": stock_critico[:200],
+        "stock_bajo_count": len(stock_bajo),
+        "stock_ok_count": len(stock_ok),
+        "slow_movers": slow[:200],
+        "medio_pago_stats": medio_pago_stats,
+        "vendedor_stats": vendedor_stats,
+        "insights": {
+            "hora_pico": f"{hora_pico:02d}:00-{(hora_pico+1):02d}:00" if hora_pico is not None else None,
+            "producto_estrella_sku": producto_estrella,
+            "producto_top_ingresos_sku": producto_top_ingresos,
+            "dia_fuerte": dia_fuerte_name,
+        }
+    }
+
+def canasta_base_por_rubro(rubro: str):
+    r = (rubro or "").strip().lower()
+    if r in ("minimarket", "almacen", "almacén"):
+        return ["pan", "leche", "huevos", "arroz", "fideos",
+                "azúcar", "sal", "aceite", "bebida", "snacks",
+                "atún", "jabón", "papel higiénico", "detergente"]
+    if r in ("botilleria", "botillería"):
+        return ["cerveza", "vino", "pisco", "whisky", "bebidas",
+                "hielo", "snacks", "agua", "energética", "refrescos"]
+    if r in ("ferreteria", "ferretería"):
+        return ["tornillos", "clavos", "tarugos", "huincha",
+                "silicona", "brocas", "destornilladores", "guantes",
+                "martillo", "alicate", "llave inglesa", "cinta aisladora"]
+    if r in ("restaurant", "restaurante", "comida"):
+        return ["pan", "carne", "pollo", "verduras", "arroz",
+                "papas", "aceite", "sal", "especias", "bebidas"]
+    if r in ("peluqueria", "peluquería", "belleza"):
+        return ["shampoo", "acondicionador", "tintes", "guantes",
+                "tijeras", "peines", "productos styling"]
+    return ["productos esenciales", "según rubro", "consultar IA"]
+
+def ia_canasta_inteligente(email: str):
+    """Canasta útil inteligente: combina top vendidos + críticos"""
+    inv = inv_load(email)["items"]
+    ventas = ventas_load(email)["items"]
+    
+    now = datetime.now(timezone.utc)
+    last_30 = now - timedelta(days=30)
+    
+    # Top vendidos
+    sku_qty_30d = {}
+    for v in ventas:
+        if v.get("estado") != "confirmada":
+            continue
+        dt = parse_iso(v.get("fecha", "")) or now
+        if dt < last_30:
+            continue
+        for ln in (v.get("lineas") or []):
+            sku = (ln.get("sku") or "").strip()
+            qty = as_int(ln.get("cantidad"), 0)
+            if sku:
+                sku_qty_30d[sku] = sku_qty_30d.get(sku, 0) + qty
+    
+    top_vendidos = sorted(sku_qty_30d.items(), key=lambda x: x[1], reverse=True)[:15]
+    
+    # Críticos
+    criticos = []
+    for p in inv:
+        if not p.get("activo", True):
+            continue
+        stock = as_int(p.get("stock"), 0)
+        minimo = as_int(p.get("stock_minimo"), 0)
+        if minimo > 0 and stock <= minimo:
+            criticos.append(p)
+    
+    # Combinación inteligente
+    canasta = []
+    
+    # Añadir críticos primero
+    for p in criticos[:10]:
+        canasta.append({
+            "sku": p.get("sku"),
+            "nombre": p.get("nombre"),
+            "tipo": "critico",
+            "stock": as_int(p.get("stock"), 0),
+            "minimo": as_int(p.get("stock_minimo"), 0),
+            "prioridad": "alta"
+        })
+    
+    # Añadir top vendidos que no sean ya críticos
+    top_skus = {item[0] for item in top_vendidos}
+    criticos_skus = {p.get("sku") for p in criticos}
+    
+    for sku, qty in top_vendidos:
+        if sku in criticos_skus:
+            continue
+        p = get_product_by_sku(email, sku)
+        if p and p.get("activo", True):
+            canasta.append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "tipo": "top_vendido",
+                "ventas_30d": qty,
+                "prioridad": "media"
+            })
+    
+    return canasta[:20]  # Limitar a 20 productos
+
+def ia_purchase_order(email: str, budget: float = 0):
+    """Genera orden de compra optimizada"""
+    inv = inv_load(email)["items"]
+    
+    # Productos críticos
+    criticos = []
+    for p in inv:
+        if not p.get("activo", True):
+            continue
+        stock = as_int(p.get("stock"), 0)
+        minimo = as_int(p.get("stock_minimo"), 0)
+        costo = as_float(p.get("precio_compra") or p.get("precio_venta") * 0.7, 0)
+        
+        if minimo > 0 and stock <= minimo and costo > 0:
+            sugerido = max(minimo - stock + minimo, minimo)  # Reponer mínimo + faltante
+            total_costo = sugerido * costo
+            
+            criticos.append({
+                "sku": p.get("sku"),
+                "nombre": p.get("nombre"),
+                "stock": stock,
+                "minimo": minimo,
+                "costo_unitario": costo,
+                "sugerido": sugerido,
+                "total_costo": total_costo,
+                "prioridad": "alta" if stock == 0 else "media"
+            })
+    
+    # Ordenar por prioridad y luego por costo
+    criticos.sort(key=lambda x: (0 if x["prioridad"] == "alta" else 1, x["total_costo"]))
+    
+    # Si hay presupuesto, filtrar
+    if budget > 0:
+        total = 0
+        orden = []
+        for item in criticos:
+            if total + item["total_costo"] <= budget:
+                orden.append(item)
+                total += item["total_costo"]
+            else:
+                # Ajustar cantidad para que quepa en el presupuesto
+                max_cantidad = int((budget - total) / item["costo_unitario"])
+                if max_cantidad >= item["minimo"]:
+                    item["sugerido"] = max_cantidad
+                    item["total_costo"] = max_cantidad * item["costo_unitario"]
+                    orden.append(item)
+                    total += item["total_costo"]
+                break
+        return {
+            "orden": orden,
+            "total": total,
+            "presupuesto": budget,
+            "utilizado": (total / budget) * 100 if budget > 0 else 100
+        }
+    
+    return {
+        "orden": criticos[:20],  # Limitar a 20 productos
+        "total": sum(item["total_costo"] for item in criticos[:20]),
+        "presupuesto": budget,
+        "utilizado": 100 if budget == 0 else 0
+    }
+
+def ia_margen_analysis(email: str):
+    """Análisis de márgenes y precios"""
+    inv = inv_load(email)["items"]
+    
+    resultados = {
+        "margen_bajo": [],
+        "error_precio": [],
+        "sin_costo": [],
+        "resumen": {
+            "total_productos": len(inv),
+            "con_costo": 0,
+            "margen_promedio": 0,
+            "margen_bajo_count": 0
+        }
+    }
+    
+    margenes = []
+    for p in inv:
+        if not p.get("activo", True):
+            continue
+        
+        precio = as_float(p.get("precio_venta"), 0)
+        costo = as_float(p.get("precio_compra"), 0)
+        
+        if costo > 0:
+            resultados["resumen"]["con_costo"] += 1
+            margen = calculate_margin(precio, costo)
+            margenes.append(margen)
+            
+            if margen < 20:  # Margen bajo
+                resultados["margen_bajo"].append({
+                    "sku": p.get("sku"),
+                    "nombre": p.get("nombre"),
+                    "precio": precio,
+                    "costo": costo,
+                    "margen": margen,
+                    "sugerido": precio * 1.3  # Subir 30%
+                })
+            
+            if precio < costo:  # Error grave
+                resultados["error_precio"].append({
+                    "sku": p.get("sku"),
+                    "nombre": p.get("nombre"),
+                    "precio": precio,
+                    "costo": costo,
+                    "perdida": costo - precio
+                })
+        else:
+            resultados["sin_costo"].append({
+                "sku": p.get("sku"),
+                "nombre": p.get("nombre"),
+                "precio": precio
+            })
+    
+    if margenes:
+        resultados["resumen"]["margen_promedio"] = sum(margenes) / len(margenes)
+        resultados["resumen"]["margen_bajo_count"] = len(resultados["margen_bajo"])
+    
+    return resultados
+
+def ia_anomalies_detection(email: str):
+    """Detección de anomalías"""
+    inv = inv_load(email)["items"]
+    ventas = ventas_load(email)["items"]
+    
+    anomalies = {
+        "stock_negativo": [],
+        "sin_movimiento": [],
+        "inactivo_con_stock": [],
+        "sin_precio": []
+    }
+    
+    now = datetime.now(timezone.utc)
+    last_90 = now - timedelta(days=90)
+    
+    # Últimas ventas por SKU
+    last_sale_by_sku = {}
+    for v in ventas:
+        if v.get("estado") != "confirmada":
+            continue
+        dt = parse_iso(v.get("fecha", "")) or now
+        for ln in (v.get("lineas") or []):
+            sku = (ln.get("sku") or "").strip()
+            if sku:
+                if sku not in last_sale_by_sku or dt > last_sale_by_sku[sku]:
+                    last_sale_by_sku[sku] = dt
+    
+    for p in inv:
+        sku = p.get("sku")
+        
+        # Stock negativo
+        stock = as_int(p.get("stock"), 0)
+        if stock < 0:
+            anomalies["stock_negativo"].append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "stock": stock
+            })
+        
+        # Sin movimiento en 90 días pero con stock
+        last_sale = last_sale_by_sku.get(sku)
+        if last_sale and last_sale < last_90 and stock > 0:
+            dias_sin_venta = (now - last_sale).days
+            anomalies["sin_movimiento"].append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "stock": stock,
+                "dias_sin_venta": dias_sin_venta
+            })
+        
+        # Inactivo con stock
+        if not p.get("activo", True) and stock > 0:
+            valor = stock * as_float(p.get("precio_venta"), 0)
+            anomalies["inactivo_con_stock"].append({
+                "sku": sku,
+                "nombre": p.get("nombre"),
+                "stock": stock,
+                "valor": valor
+            })
+        
+        # Sin precio de venta
+        precio = as_float(p.get("precio_venta"), 0)
+        if precio <= 0:
+            anomalies["sin_precio"].append({
+                "sku": sku,
+                "nombre": p.get("nombre")
+            })
+    
+    return anomalies
+
+def ia_seller_analysis(email: str):
+    """Análisis de vendedores"""
+    ventas = ventas_load(email)["items"]
+    
+    now = datetime.now(timezone.utc)
+    last_30 = now - timedelta(days=30)
+    
+    seller_stats = {}
+    seller_products = {}
+    
+    for v in ventas:
+        if v.get("estado") != "confirmada":
+            continue
+        
+        dt = parse_iso(v.get("fecha", "")) or now
+        if dt < last_30:
+            continue
+        
+        seller = v.get("vendedor_nombre") or "Sin vendedor"
+        total = as_float((v.get("totales") or {}).get("total"), 0)
+        
+        if seller not in seller_stats:
+            seller_stats[seller] = {
+                "ventas": 0,
+                "total": 0,
+                "boletas": 0,
+                "productos": {}
+            }
+        
+        seller_stats[seller]["ventas"] += 1
+        seller_stats[seller]["total"] += total
+        
+        # Productos por vendedor
+        for ln in (v.get("lineas") or []):
+            sku = (ln.get("sku") or "").strip()
+            if sku:
+                if sku not in seller_stats[seller]["productos"]:
+                    seller_stats[seller]["productos"][sku] = 0
+                seller_stats[seller]["productos"][sku] += as_int(ln.get("cantidad"), 0)
+                
+                # Global por producto
+                if sku not in seller_products:
+                    seller_products[sku] = {}
+                seller_products[sku][seller] = seller_products[sku].get(seller, 0) + 1
+    
+    # Convertir a lista ordenada
+    seller_list = []
+    for seller, stats in seller_stats.items():
+        ticket_promedio = stats["total"] / stats["ventas"] if stats["ventas"] > 0 else 0
+        
+        # Top 3 productos del vendedor
+        top_products = sorted(stats["productos"].items(), key=lambda x: x[1], reverse=True)[:3]
+        
+        seller_list.append({
+            "nombre": seller,
+            "ventas": stats["ventas"],
+            "total": stats["total"],
+            "ticket_promedio": ticket_promedio,
+            "top_productos": [{"sku": sku, "cantidad": qty} for sku, qty in top_products]
+        })
+    
+    # Ordenar por total
+    seller_list.sort(key=lambda x: x["total"], reverse=True)
+    
+    return {
+        "sellers": seller_list,
+        "total_vendedores": len(seller_list),
+        "mejor_vendedor": seller_list[0]["nombre"] if seller_list else None,
+        "seller_products": seller_products
+    }
+
+def ia_ready_checklist(email: str):
+    """Checklist de datos para IA"""
+    inv = inv_load(email)["items"]
+    ventas = ventas_load(email)["items"]
+    
+    total_productos = len(inv)
+    
+    checklist = []
+    
+    # 1. Productos con costo
+    productos_con_costo = sum(1 for p in inv if as_float(p.get("precio_compra"), 0) > 0)
+    checklist.append({
+        "id": "cost",
+        "name": "Productos con costo",
+        "complete": productos_con_costo > 0,
+        "details": f"{productos_con_costo}/{total_productos} productos tienen costo",
+        "action": "Agrega costo a tus productos para cálculos precisos" if productos_con_costo == 0 else ""
+    })
+    
+    # 2. Stock mínimo definido
+    productos_con_minimo = sum(1 for p in inv if as_int(p.get("stock_minimo"), 0) > 0)
+    checklist.append({
+        "id": "min",
+        "name": "Stock mínimo definido",
+        "complete": productos_con_minimo > 0,
+        "details": f"{productos_con_minimo}/{total_productos} productos tienen stock mínimo",
+        "action": "Define stock mínimo para alertas de reposición" if productos_con_minimo == 0 else ""
+    })
+    
+    # 3. Categorías asignadas
+    productos_con_categoria = sum(1 for p in inv if p.get("categoria") and p.get("categoria").strip())
+    checklist.append({
+        "id": "category",
+        "name": "Categorías asignadas",
+        "complete": productos_con_categoria > 0,
+        "details": f"{productos_con_categoria}/{total_productos} productos tienen categoría",
+        "action": "Asigna categorías para mejor organización" if productos_con_categoria == 0 else ""
+    })
+    
+    # 4. Ventas registradas
+    has_sales = len(ventas) > 0
+    checklist.append({
+        "id": "sales",
+        "name": "Ventas registradas",
+        "complete": has_sales,
+        "details": f"{len(ventas)} ventas registradas",
+        "action": "Registra ventas para análisis de rotación" if not has_sales else ""
+    })
+    
+    # 5. Imágenes subidas
+    productos_con_imagen = sum(1 for p in inv if p.get("imagen_key") or p.get("image_key"))
+    checklist.append({
+        "id": "images",
+        "name": "Imágenes de productos",
+        "complete": productos_con_imagen > 0,
+        "details": f"{productos_con_imagen}/{total_productos} productos tienen imagen",
+        "action": "Sube imágenes para mejorar el catálogo" if productos_con_imagen == 0 else ""
+    })
+    
+    # 6. Precios de venta
+    productos_con_precio = sum(1 for p in inv if as_float(p.get("precio_venta"), 0) > 0)
+    checklist.append({
+        "id": "price",
+        "name": "Precios de venta",
+        "complete": productos_con_precio > 0,
+        "details": f"{productos_con_precio}/{total_productos} productos tienen precio",
+        "action": "Asigna precios a todos los productos" if productos_con_precio == 0 else ""
+    })
+    
+    # Calcular porcentaje de completitud
+    complete_count = sum(1 for item in checklist if item["complete"])
+    total_items = len(checklist)
+    completion_percentage = int((complete_count / total_items) * 100) if total_items > 0 else 0
+    
+    return {
+        "checklist": checklist,
+        "summary": {
+            "complete": complete_count,
+            "total": total_items,
+            "percentage": completion_percentage,
+            "status": "excelente" if completion_percentage >= 90 else "bueno" if completion_percentage >= 70 else "regular" if completion_percentage >= 50 else "limitado"
+        }
+    }
+
+# ============================================================
+# IMPORT/EXPORT CSV
+# ============================================================
+def process_csv_import(email: str, csv_data: str, mode: str = "merge"):
+    """Procesa importación CSV"""
+    inv = inv_load(email)
+    
+    if mode == "replace":
+        inv["items"] = []
+    
+    reader = csv.DictReader(io.StringIO(csv_data))
+    imported = 0
+    skipped = 0
+    errors = []
+    
+    for row_idx, row in enumerate(reader, start=2):
+        try:
+            sku_raw = row.get("sku") or row.get("SKU") or ""
+            if not sku_raw:
+                skipped += 1
+                continue
+            
+            # Buscar producto existente
+            existing_idx = None
+            for i, item in enumerate(inv["items"]):
+                if (item.get("sku") or "").strip() == sku_raw.strip():
+                    existing_idx = i
+                    break
+            
+            prod = {
+                "sku": sku_raw.strip(),
+                "nombre": (row.get("nombre") or row.get("producto") or row.get("Nombre") or "").strip(),
+                "categoria": (row.get("categoria") or row.get("Categoria") or row.get("Categoría") or "").strip(),
+                "marca": (row.get("marca") or row.get("Marca") or "").strip(),
+                "unidad": (row.get("unidad") or row.get("Unidad") or "unidad").strip(),
+                "color": row.get("color") or row.get("Color") or None,
+                "tamano": row.get("tamano") or row.get("tamaño") or row.get("Tamaño") or None,
+                "precio_venta": as_float(row.get("precio_venta") or row.get("precio") or row.get("PrecioVenta") or 0),
+                "precio_compra": as_float(row.get("precio_compra") or row.get("costo") or row.get("Costo") or 0),
+                "stock": as_int(row.get("stock") or row.get("Stock") or 0),
+                "stock_minimo": as_int(row.get("stock_minimo") or row.get("stockMin") or row.get("StockMinimo") or 0),
+                "activo": str(row.get("activo") or row.get("Activo") or "true").lower() not in ("false", "0", "no", "n"),
+            }
+            
+            if mode == "update" and existing_idx is None:
+                skipped += 1
+                continue
+            
+            if existing_idx is not None:
+                # Actualizar existente
+                existing = inv["items"][existing_idx]
+                # Mantener campos que no vienen en CSV
+                prod["created_at"] = existing.get("created_at", now_iso())
+                prod["imagen_key"] = existing.get("imagen_key")
+                inv["items"][existing_idx] = {**existing, **prod}
+            else:
+                # Nuevo producto
+                prod["created_at"] = now_iso()
+                prod["updated_at"] = now_iso()
+                inv["items"].append(prod)
+            
+            imported += 1
+            
+        except Exception as e:
+            skipped += 1
+            errors.append({"row": row_idx, "error": str(e), "data": row})
+    
+    inv_save(email, inv)
+    
+    # Recalcular KPIs
+    kpi = calc_kpis(email)
+    kpi_cache_save(email, kpi)
+    
+    return {
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors[:50]  # Limitar errores mostrados
+    }
+
+def export_inventario_csv(email: str):
+    """Exporta inventario a CSV"""
+    inv = inv_load(email)["items"]
+    
+    output = io.StringIO()
+    writer = csv.writer(output)
+    
+    # Encabezados
+    writer.writerow([
+        "sku", "nombre", "categoria", "marca", "unidad",
+        "color", "tamano", "precio_venta", "precio_compra",
+        "stock", "stock_minimo", "activo"
+    ])
+    
+    # Datos
+    for p in inv:
+        writer.writerow([
+            p.get("sku", ""),
+            p.get("nombre", ""),
+            p.get("categoria", ""),
+            p.get("marca", ""),
+            p.get("unidad", "unidad"),
+            p.get("color", ""),
+            p.get("tamano", ""),
+            p.get("precio_venta", 0),
+            p.get("precio_compra", 0),
+            p.get("stock", 0),
+            p.get("stock_minimo", 0),
+            "si" if p.get("activo", True) else "no"
+        ])
+    
+    csv_content = output.getvalue()
+    filename = f"inventario_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+    key = f"{tenant_base(email)}exports/{filename}"
+    
+    s3_put_bytes(key, csv_content.encode('utf-8'), "text/csv")
+    
+    return {
+        "filename": filename,
+        "key": key,
+        "presigned_url": s3_presign_get(key)
+    }
+
+def export_ventas_csv(email: str, start_date: str = None, end_date: str = None):
+    """Exporta ventas a CSV"""
+    ventas = ventas_load(email)["items"]
+    
+    # Filtrar por fecha si se especifica
+    if start_date or end_date:
+        filtered = []
+        for v in ventas:
+            fecha = parse_iso(v.get("fecha", ""))
+            if not fecha:
+                continue
+            
+            if start_date and fecha.date() < datetime.fromisoformat(start_date + "T00:00:00").date():
+                continue
+            if end_date and fecha.date() > datetime.fromisoformat(end_date + "T23:59:59").date():
+                continue
+            
+            filtered.append(v)
+        ventas = filtered
+    
+    output = io.StringIO()
+    writer = csv.writer(output)
+    
+    # Encabezados
+    writer.writerow([
+        "venta_id", "fecha", "vendedor", "medio_pago",
+        "subtotal", "descuento", "total", "estado"
+    ])
+    
+    # Datos
+    for v in ventas:
+        totales = v.get("totales") or {}
+        writer.writerow([
+            v.get("venta_id", ""),
+            v.get("fecha", ""),
+            v.get("vendedor_nombre", ""),
+            v.get("medio_pago", ""),
+            totales.get("subtotal", 0),
+            totales.get("descuento_total", 0),
+            totales.get("total", 0),
+            v.get("estado", "")
+        ])
+    
+    csv_content = output.getvalue()
+    filename = f"ventas_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+    key = f"{tenant_base(email)}exports/{filename}"
+    
+    s3_put_bytes(key, csv_content.encode('utf-8'), "text/csv")
+    
+    return {
+        "filename": filename,
+        "key": key,
+        "presigned_url": s3_presign_get(key)
+    }
+
+# ============================================================
+# PRINT (boleta / cierres)
+# ============================================================
+def render_boleta_html(tenant: dict, venta: dict):
+    negocio = html_escape(tenant.get("nombre_negocio") or tenant.get("nombre") or "Negocio")
+    direccion = html_escape(tenant.get("direccion") or "")
+    rut = html_escape(tenant.get("rut") or "")
+    tel = html_escape(tenant.get("telefono") or "")
+
+    vid = html_escape(venta.get("venta_id"))
+    fecha = html_escape(venta.get("fecha"))
+    mp = html_escape(venta.get("medio_pago"))
+    vend = html_escape(venta.get("vendedor_nombre") or "—")
+
+    tot = venta.get("totales") or {}
+    subtotal = as_float(tot.get("subtotal"), 0)
+    descuento = as_float(tot.get("descuento_total"), 0)
+    total = as_float(tot.get("total"), 0)
+    
+    # Formatear fecha
+    fecha_obj = parse_iso(fecha) or datetime.now(timezone.utc)
+    fecha_formateada = fecha_obj.strftime("%d/%m/%Y %H:%M")
+
+    rows = []
+    for ln in (venta.get("lineas") or []):
+        rows.append(f"""
+          <tr>
+            <td style="text-align:center; padding:8px 4px;">{as_int(ln.get("cantidad"),0)}</td>
+            <td style="padding:8px 4px;">{html_escape(ln.get("nombre") or ln.get("sku"))}</td>
+            <td style="text-align:right; padding:8px 4px;">${as_float(ln.get("precio_unitario"),0):,.0f}</td>
+            <td style="text-align:right; padding:8px 4px;">${as_float(ln.get("subtotal"),0):,.0f}</td>
+          </tr>
+        """)
+    rows_html = "\n".join(rows)
+    
+    # Calculos de impuestos
+    iva = int(total * 0.19)
+    neto = total - iva
+
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Boleta {vid}</title>
+  <style>
+    @media print {{
+      @page {{ size: auto; margin: 0; }}
+      body {{ margin: 0.5cm; }}
+    }}
+    body {{
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      margin: 0;
+      padding: 0;
+      background: #fff;
+      color: #000;
+      font-size: 12px;
+      line-height: 1.4;
+    }}
+    .container {{
+      max-width: 80mm;
+      margin: 0 auto;
+      padding: 12px;
+    }}
+    .header {{
+      text-align: center;
+      border-bottom: 2px dashed #ccc;
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+    }}
+    .business-name {{
+      font-size: 16px;
+      font-weight: bold;
+      margin: 4px 0;
+      text-transform: uppercase;
+    }}
+    .business-info {{
+      font-size: 10px;
+      color: #666;
+      margin: 2px 0;
+    }}
+    .receipt-title {{
+      text-align: center;
+      font-size: 14px;
+      font-weight: bold;
+      margin: 8px 0;
+      text-transform: uppercase;
+    }}
+    .receipt-info {{
+      display: flex;
+      justify-content: space-between;
+      margin: 6px 0;
+      font-size: 11px;
+    }}
+    .receipt-info div {{
+      flex: 1;
+    }}
+    .table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+    }}
+    .table th {{
+      border-bottom: 1px solid #000;
+      padding: 6px 4px;
+      text-align: left;
+      font-size: 11px;
+      font-weight: bold;
+    }}
+    .table td {{
+      padding: 6px 4px;
+      border-bottom: 1px dashed #ddd;
+    }}
+    .totals {{
+      margin-top: 12px;
+      border-top: 2px dashed #ccc;
+      padding-top: 10px;
+    }}
+    .total-row {{
+      display: flex;
+      justify-content: space-between;
+      margin: 4px 0;
+    }}
+    .total-label {{
+      font-weight: bold;
+    }}
+    .total-amount {{
+      font-weight: bold;
+      font-size: 13px;
+    }}
+    .grand-total {{
+      font-size: 14px;
+      color: #000;
+      border-top: 2px solid #000;
+      margin-top: 8px;
+      padding-top: 8px;
+    }}
+    .footer {{
+      text-align: center;
+      margin-top: 16px;
+      padding-top: 10px;
+      border-top: 2px dashed #ccc;
+      font-size: 10px;
+      color: #666;
+    }}
+    .barcode {{
+      text-align: center;
+      margin: 10px 0;
+      font-family: monospace;
+      letter-spacing: 1px;
+    }}
+    .print-btn {{
+      display: none;
+    }}
+    @media screen {{
+      .print-btn {{
+        display: block;
+        width: 100%;
+        padding: 12px;
+        background: #4f46e5;
+        color: white;
+        border: none;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: bold;
+        cursor: pointer;
+        margin-top: 20px;
+      }}
+      .print-btn:hover {{
+        background: #4338ca;
+      }}
+    }}
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div class="business-name">{negocio}</div>
+    <div class="business-info">{direccion}</div>
+    <div class="business-info">RUT: {rut} | Tel: {tel}</div>
+  </div>
+  
+  <div class="receipt-title">BOLETA ELECTRÓNICA</div>
+  
+  <div class="receipt-info">
+    <div><strong>N°:</strong> {vid}</div>
+    <div style="text-align:right"><strong>Fecha:</strong> {fecha_formateada}</div>
+  </div>
+  
+  <div class="receipt-info">
+    <div><strong>Vendedor:</strong> {vend}</div>
+    <div style="text-align:right"><strong>Pago:</strong> {mp.upper()}</div>
+  </div>
+  
+  <table class="table">
+    <thead>
+      <tr>
+        <th style="width:15%">Cant</th>
+        <th style="width:45%">Descripción</th>
+        <th style="width:20%; text-align:right">P.Unit</th>
+        <th style="width:20%; text-align:right">Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      {rows_html}
+    </tbody>
+  </table>
+  
+  <div class="totals">
+    <div class="total-row">
+      <span class="total-label">Subtotal:</span>
+      <span class="total-amount">${subtotal:,.0f}</span>
+    </div>
+    <div class="total-row">
+      <span>Descuento:</span>
+      <span>-${descuento:,.0f}</span>
+    </div>
+    <div class="total-row" style="border-top:1px solid #ddd; padding-top:6px;">
+      <span>Neto:</span>
+      <span>${neto:,.0f}</span>
+    </div>
+    <div class="total-row">
+      <span>IVA (19%):</span>
+      <span>${iva:,.0f}</span>
+    </div>
+    <div class="total-row grand-total">
+      <span>TOTAL:</span>
+      <span>${total:,.0f}</span>
+    </div>
+  </div>
+  
+  <div class="barcode">
+    * {vid} *
+  </div>
+  
+  <div class="footer">
+    <div>¡Gracias por su compra!</div>
+    <div>Conserve este comprobante</div>
+    <div>Documento tributario electrónico</div>
+    <div>www.osofpremium.cl</div>
+  </div>
+  
+  <button class="print-btn" onclick="window.print()">🖨️ Imprimir Boleta</button>
+</div>
+<script>
+  // Auto-print en algunos navegadores
+  if(window.location.search.includes('autoprint')) {{
+    window.print();
+  }}
+  
+  // Auto-cerrar después de imprimir
+  window.onafterprint = function() {{
+    setTimeout(() => {{
+      if(window.opener) window.close();
+    }}, 1000);
+  }};
+</script>
+</body>
+</html>
+"""
+
+def html_escape(s):
+    return (str(s or "")
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#039;"))
+
+# ============================================================
+# ROUTER
+# ============================================================
+def route(event):
+    method = get_method(event)
+    path = get_path(event)
+
+    # Preflight CORS
+    if method == "OPTIONS":
+        return resp(event, 200, {"ok": True})
+
+    body = parse_json_body(event)
+    q = get_query(event)
+    seg = [s for s in path.split("/") if s]
+
+    # -------------------------
+    # HEALTH SIMPLE
+    # -------------------------
+    if seg == [] and method == "GET":
+        return resp(event, 200, {"ok": True, "service": "osoft-premium-backend", "time": now_iso()})
+
+    # -------------------------
+    # ADMIN
+    # -------------------------
+    if seg[:2] == ["admin", "login"] and method == "POST":
+        admin, err = admin_auth_or_401(event, allow_body=True)
+        if err:
+            return err
+        return resp(event, 200, {"ok": True, "role": "admin", "admin": strip_password_fields(admin)})
+
+    if seg[:1] == ["admin"]:
+        admin, err = admin_auth_or_401(event, allow_body=False)
+        if err:
+            return err
+        admin_email = (admin.get("email") or "").strip().lower()
+
+        # GET /admin/tenants
+        if seg[:2] == ["admin", "tenants"] and len(seg) == 2 and method == "GET":
+            idx = tenants_index_load()
+            return resp(event, 200, {"ok": True, "updated_at": idx.get("updated_at"),
+                                     "tenants": idx.get("tenants", [])})
+
+        # POST /admin/tenants
+        if seg[:2] == ["admin", "tenants"] and len(seg) == 2 and method == "POST":
+            t_email = safe_email(body.get("email") or "")
+            t_existing = load_tenant(t_email)
+            if t_existing:
+                return resp(event, 409, {"ok": False, "error": "Tenant ya existe"})
+
+            tenant_obj = {
+                "tenant_id": t_email,
+                "email": t_email,
+                "password": body.get("password") or "",
+                "nombre_negocio": body.get("nombre_negocio") or body.get("nombre") or "",
+                "rubro": body.get("rubro") or "minimarket",
+                "plan": (body.get("plan") or "premium").lower(),
+                "estado": "activo",
+                "rut": body.get("rut"),
+                "telefono": body.get("telefono"),
+                "direccion": body.get("direccion"),
+                "config": body.get("config") or {
+                    "requiere_vendedor": False,
+                    "permite_stock_negativo": False,
+                    "target_margin": 30
+                },
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+                "last_activity_at": None,
+            }
+            if not tenant_obj["password"]:
+                return resp(event, 400, {"ok": False, "error": "password requerido para el tenant"})
+
+            init_tenant_files(t_email, tenant_obj)
+
+            idx = tenants_index_load()
+            _, found = find_tenant_in_index(idx, t_email)
+            if found:
+                return resp(event, 409, {"ok": False, "error": "Tenant ya existe en index"})
+            idx["tenants"].append({
+                "email": t_email,
+                "nombre": tenant_obj["nombre_negocio"],
+                "rubro": tenant_obj["rubro"],
+                "plan": tenant_obj["plan"],
+                "estado": tenant_obj["estado"],
+                "creado": tenant_obj["created_at"],
+                "ultima_actividad": tenant_obj["last_activity_at"],
+            })
+            tenants_index_save(idx)
+
+            write_audit("crear_tenant", admin_email, t_email,
+                        {"plan": tenant_obj["plan"], "rubro": tenant_obj["rubro"]})
+            return resp(event, 201, {"ok": True, "tenant": strip_password_fields(tenant_obj)})
+
+        # /admin/tenants/{email}
+        if seg[:2] == ["admin", "tenants"] and len(seg) == 3:
+            t_email = safe_email(seg[2])
+            tenant = load_tenant(t_email)
+
+            if method == "GET":
+                if not tenant:
+                    return resp(event, 404, {"ok": False, "error": "Tenant no existe"})
+                return resp(event, 200, {"ok": True, "tenant": strip_password_fields(tenant)})
+
+            if method == "PATCH":
+                if not tenant:
+                    return resp(event, 404, {"ok": False, "error": "Tenant no existe"})
+
+                editable = ["nombre_negocio", "rubro", "plan", "rut",
+                            "telefono", "direccion", "estado", "config"]
+                for f in editable:
+                    if f in body:
+                        tenant[f] = body[f]
+                if "password" in body and body["password"]:
+                    tenant["password"] = body["password"]
+
+                tenant["updated_at"] = now_iso()
+                s3_put_json(f"{tenant_base(t_email)}tenant.json", tenant)
+
+                idx = tenants_index_load()
+                i, rec = find_tenant_in_index(idx, t_email)
+                if i is not None:
+                    idx["tenants"][i] = {
+                        **rec,
+                        "nombre": tenant.get("nombre_negocio") or rec.get("nombre"),
+                        "rubro": tenant.get("rubro") or rec.get("rubro"),
+                        "plan": tenant.get("plan") or rec.get("plan"),
+                        "estado": tenant.get("estado") or rec.get("estado"),
+                        "ultima_actividad": tenant.get("last_activity_at") or rec.get("ultima_actividad"),
+                    }
+                    tenants_index_save(idx)
+
+                write_audit("editar_tenant", admin_email, t_email,
+                            {"fields": list(body.keys())})
+                return resp(event, 200, {"ok": True, "tenant": strip_password_fields(tenant)})
+
+            if method == "DELETE":
+                if not tenant:
+                    return resp(event, 404, {"ok": False, "error": "Tenant no existe"})
+                tenant["estado"] = "inactivo"
+                tenant["updated_at"] = now_iso()
+                s3_put_json(f"{tenant_base(t_email)}tenant.json", tenant)
+
+                idx = tenants_index_load()
+                i, rec = find_tenant_in_index(idx, t_email)
+                if i is not None:
+                    idx["tenants"][i] = {**rec, "estado": "inactivo"}
+                    tenants_index_save(idx)
+
+                write_audit("desactivar_tenant", admin_email, t_email, {})
+                return resp(event, 200, {"ok": True})
+
+        # GET /admin/kpi
+        if seg[:2] == ["admin", "kpi"] and method == "GET":
+            idx = tenants_index_load()
+            tenants = [t for t in idx.get("tenants", []) if t.get("estado") == "activo"]
+            total_today = total_month = boletas_today = boletas_month = stock_rojo = 0
+
+            for t in tenants:
+                em = t.get("email")
+                if not em:
+                    continue
+                kpi = kpi_cache_load(em)
+                hoy = kpi.get("hoy") or {}
+                mes = kpi.get("mes") or {}
+                total_today += as_float(hoy.get("ventas"), 0)
+                total_month += as_float(mes.get("ventas"), 0)
+                boletas_today += as_int(hoy.get("boletas"), 0)
+                boletas_month += as_int(mes.get("boletas"), 0)
+                for s in (kpi.get("stock_critico") or []):
+                    if s.get("nivel") == "rojo":
+                        stock_rojo += 1
+
+            ticket_today = int(total_today / boletas_today) if boletas_today else 0
+            ticket_month = int(total_month / boletas_month) if boletas_month else 0
+
+            return resp(event, 200, {"ok": True, "kpi": {
+                "tenants_activos": len(tenants),
+                "ventas_hoy": total_today,
+                "ventas_mes": total_month,
+                "boletas_hoy": boletas_today,
+                "boletas_mes": boletas_month,
+                "ticket_hoy": ticket_today,
+                "ticket_mes": ticket_month,
+                "stock_rojo_total": stock_rojo,
+            }})
+
+        # GET /admin/audit
+        if seg[:2] == ["admin", "audit"] and method == "GET":
+            date = q.get("date") or today_ymd_utc()
+            k = key_audit_for_day(date)
+            data = s3_get_json(k, default={"items": []})
+            return resp(event, 200, {"ok": True, "date": date, "audit": data})
+
+        return resp(event, 404, {"ok": False, "error": "Ruta admin no encontrada"})
+
+    # -------------------------
+    # AUTH TENANT
+    # -------------------------
+    if seg[:2] == ["auth", "login"] and method == "POST":
+        tenant, err = tenant_auth_or_401(event, tenant_email=None, allow_body=True)
+        if err:
+            return err
+        return resp(event, 200, {"ok": True, "role": "tenant", "tenant": strip_password_fields(tenant)})
+
+    # logout simple: el front sólo borra credenciales locales
+    if seg[:2] == ["auth", "logout"] and method == "POST":
+        return resp(event, 200, {"ok": True})
+
+    # -------------------------
+    # TENANT
+    # -------------------------
+    if seg[:1] == ["tenant"]:
+        tenant_email = (get_header(event, "x-user") or "").strip().lower()
+        tenant, err = tenant_auth_or_401(event, tenant_email=tenant_email, allow_body=False)
+        if err:
+            return err
+        email = tenant["email"]
+        tconf = tenant.get("config") or {}
+
+        # GET /tenant/me
+        if seg[:2] == ["tenant", "me"] and method == "GET":
+            return resp(event, 200, {"ok": True, "tenant": strip_password_fields(tenant)})
+
+        # GET /tenant/dashboard
+        if seg[:2] == ["tenant", "dashboard"] and method == "GET":
+            kpi = calc_kpis(email)
+            kpi_cache_save(email, kpi)
+            return resp(event, 200, {"ok": True, "kpi": kpi, "tenant": {"nombre_negocio": tenant.get("nombre_negocio")}})
+
+        # ----------------- INVENTARIO -----------------
+        # GET/POST /tenant/inventario
+        if seg[:2] == ["tenant", "inventario"] and len(seg) == 2:
+            if method == "GET":
+                inv = inv_load(email)
+                for p in inv["items"]:
+                    # Agregar URL de imagen si existe
+                    ik = p.get("imagen_key")
+                    if ik:
+                        abs_key = f"{tenant_base(email)}{ik}" if not str(ik).startswith(PREFIX) else ik
+                        p["imagen_url"] = s3_url_for_key(abs_key)
+                return resp(event, 200, {"ok": True, "inventario": inv})
+
+            if method == "POST":
+                producto = dict(body or {})
+                imagen_b64 = producto.pop("imagen_base64", None)
+                saved = upsert_producto(email, producto)
+
+                if imagen_b64:
+                    abs_key_base = f"{tenant_base(email)}images/products/{saved['sku']}"
+                    try:
+                        raw = decode_base64_field(imagen_b64)
+                        ctype, ext = detect_image_type(raw)
+                        abs_key = abs_key_base + f".{ext}"
+                        s3_put_bytes(abs_key, raw, ctype)
+                        saved["imagen_key"] = f"images/products/{saved['sku']}.{ext}"
+                        saved = upsert_producto(email, saved)
+                    except Exception as ex:
+                        return resp(event, 400, {"ok": False, "error": f"Error guardando imagen: {ex}"})
+
+                kpi = calc_kpis(email)
+                kpi_cache_save(email, kpi)
+                return resp(event, 200, {"ok": True, "producto": saved})
+
+        # PATCH/DELETE /tenant/inventario/{sku}
+        if seg[:2] == ["tenant", "inventario"] and len(seg) == 3:
+            sku = seg[2].strip()
+
+            if method == "PATCH":
+                patch = dict(body or {})
+                patch["sku"] = sku
+                imagen_b64 = patch.pop("imagen_base64", None)
+                saved = upsert_producto(email, patch)
+
+                if imagen_b64:
+                    abs_key_base = f"{tenant_base(email)}images/products/{safe_sku(saved['sku'])}"
+                    try:
+                        raw = decode_base64_field(imagen_b64)
+                        ctype, ext = detect_image_type(raw)
+                        abs_key = abs_key_base + f".{ext}"
+                        s3_put_bytes(abs_key, raw, ctype)
+                        saved["imagen_key"] = f"images/products/{saved['sku']}.{ext}"
+                        saved = upsert_producto(email, saved)
+                    except Exception as ex:
+                        return resp(event, 400, {"ok": False, "error": f"Error guardando imagen: {ex}"})
+
+                kpi = calc_kpis(email)
+                kpi_cache_save(email, kpi)
+                return resp(event, 200, {"ok": True, "producto": saved})
+
+            if method == "DELETE":
+                saved = mark_producto_inactivo(email, sku)
+                kpi = calc_kpis(email)
+                kpi_cache_save(email, kpi)
+                return resp(event, 200, {"ok": True, "producto": saved})
+
+        # POST /tenant/inventario/{sku}/image
+        if len(seg) == 4 and seg[0] == "tenant" and seg[1] == "inventario" and seg[3] == "image" and method == "POST":
+            sku = safe_sku(seg[2])
+            img = (body or {}).get("imagen_base64")
+            if not img:
+                return resp(event, 400, {"ok": False, "error": "imagen_base64 requerida"})
+
+            abs_key_base = f"{tenant_base(email)}images/products/{sku}"
+            raw = decode_base64_field(img)
+            ctype, ext = detect_image_type(raw)
+            abs_key = abs_key_base + f".{ext}"
+            s3_put_bytes(abs_key, raw, ctype)
+
+            saved = upsert_producto(email, {"sku": sku, "imagen_key": f"images/products/{sku}.{ext}"})
+            return resp(event, 200, {"ok": True, "producto": saved,
+                                     "public_url": s3_url_for_key(abs_key),
+                                     "presign_url": s3_presign_get(abs_key)})
+
+        # GET /tenant/product/{sku}
+        if seg[:2] == ["tenant", "product"] and len(seg) == 3 and method == "GET":
+            sku = safe_sku(seg[2])
+            inv = inv_load(email)["items"]
+            prod = next((p for p in inv if (p.get("sku") or "").strip() == sku), None)
+            if not prod:
+                return resp(event, 404, {"ok": False, "error": "Producto no existe"})
+            return resp(event, 200, {"ok": True, "producto": prod})
+
+        # ----------------- VENTAS -----------------
+        if seg[:3] == ["tenant", "sales", "batch"] and method == "POST":
+            venta = register_sale_batch(email, body or {}, tconf)
+            return resp(event, 200, {"ok": True, "venta": venta})
+
+        if seg[:2] == ["tenant", "ventas"] and len(seg) == 2 and method == "GET":
+            ventas_data = ventas_load(email)
+            # Ordenar por fecha descendente
+            ventas_data["items"].sort(key=lambda x: x.get("fecha", ""), reverse=True)
+            return resp(event, 200, {"ok": True, "ventas": ventas_data})
+
+        if seg[:2] == ["tenant", "ventas"] and len(seg) == 3 and method == "GET":
+            venta = find_venta(email, seg[2])
+            if not venta:
+                return resp(event, 404, {"ok": False, "error": "Venta no existe"})
+            return resp(event, 200, {"ok": True, "venta": venta})
+
+        # ----------------- IA -----------------
+        if seg[:3] == ["tenant", "ia", "reponer"] and method == "GET":
+            kpi = calc_kpis(email)
+            return resp(event, 200, {"ok": True, "reposicion": kpi.get("stock_critico", [])})
+
+        if seg[:3] == ["tenant", "ia", "mixlento"] and method == "GET":
+            kpi = calc_kpis(email)
+            return resp(event, 200, {"ok": True, "mix_lento": kpi.get("slow_movers", [])})
+
+        if seg[:3] == ["tenant", "ia", "canasta_base"] and method == "GET":
+            rubro = tenant.get("rubro") or ""
+            return resp(event, 200, {"ok": True, "rubro": rubro,
+                                     "items": canasta_base_por_rubro(rubro)})
+
+        if seg[:3] == ["tenant", "ia", "canasta_inteligente"] and method == "GET":
+            canasta = ia_canasta_inteligente(email)
+            return resp(event, 200, {"ok": True, "canasta": canasta})
+
+        if seg[:3] == ["tenant", "ia", "purchase_order"] and method == "POST":
+            budget = as_float(body.get("budget"), 0)
+            orden = ia_purchase_order(email, budget)
+            return resp(event, 200, {"ok": True, "orden": orden})
+
+        if seg[:3] == ["tenant", "ia", "margenes"] and method == "GET":
+            analisis = ia_margen_analysis(email)
+            return resp(event, 200, {"ok": True, "analisis": analisis})
+
+        if seg[:3] == ["tenant", "ia", "anomalies"] and method == "GET":
+            anomalies = ia_anomalies_detection(email)
+            return resp(event, 200, {"ok": True, "anomalies": anomalies})
+
+        if seg[:3] == ["tenant", "ia", "vendedores"] and method == "GET":
+            analisis = ia_seller_analysis(email)
+            return resp(event, 200, {"ok": True, "analisis": analisis})
+
+        if seg[:3] == ["tenant", "ia", "ready_checklist"] and method == "GET":
+            checklist = ia_ready_checklist(email)
+            return resp(event, 200, {"ok": True, "checklist": checklist})
+
+        # IA Copilot - Preguntas
+        if seg[:3] == ["tenant", "ia", "copilot"] and method == "POST":
+            pregunta = (body or {}).get("pregunta", "").lower()
+            
+            # Respuestas basadas en el tipo de pregunta
+            respuesta = {
+                "pregunta": pregunta,
+                "resumen": "",
+                "evidencia": [],
+                "acciones": []
+            }
+            
+            if "reponer" in pregunta or "stock" in pregunta or "crítico" in pregunta:
+                kpi = calc_kpis(email)
+                criticos = kpi.get("stock_critico", [])
+                respuesta["resumen"] = f"Hay {len(criticos)} productos críticos que requieren atención inmediata."
+                respuesta["evidencia"] = [f"{p['nombre']}: Stock {p['stock']} (mín {p['stock_minimo']})" for p in criticos[:5]]
+                respuesta["acciones"] = ["Revisar IA Reposición", "Generar orden de compra"]
+                
+            elif "mix" in pregunta or "lento" in pregunta or "parado" in pregunta:
+                kpi = calc_kpis(email)
+                lentos = kpi.get("slow_movers", [])
+                respuesta["resumen"] = f"Hay {len(lentos)} productos con baja rotación."
+                respuesta["evidencia"] = [f"{p['nombre']}: {p['dias_sin_venta']} días sin venta" for p in lentos[:5]]
+                respuesta["acciones"] = ["Revisar IA Mix Lento", "Planificar promociones"]
+                
+            elif "vendedor" in pregunta or "mejor" in pregunta:
+                analisis = ia_seller_analysis(email)
+                mejor = analisis.get("mejor_vendedor")
+                respuesta["resumen"] = f"El mejor vendedor es {mejor}" if mejor else "No hay datos suficientes de vendedores."
+                respuesta["acciones"] = ["Ver análisis completo de vendedores"]
+                
+            elif "top" in pregunta or "más vendido" in pregunta:
+                kpi = calc_kpis(email)
+                top_sku = kpi.get("insights", {}).get("producto_estrella_sku")
+                respuesta["resumen"] = f"Producto más vendido: {top_sku}" if top_sku else "No hay datos suficientes."
+                respuesta["acciones"] = ["Ver catálogo", "Revisar stock del producto"]
+                
+            else:
+                respuesta["resumen"] = "Puedo ayudarte con reposición, mix lento, análisis de vendedores, márgenes y más."
+                respuesta["acciones"] = ["Revisar IA-Ready checklist", "Explorar todas las IAs"]
+            
+            return resp(event, 200, {"ok": True, "respuesta": respuesta})
+
+        # ----------------- IMPORT/EXPORT -----------------
+        if seg[:3] == ["tenant", "import", "inventario"] and method == "POST":
+            csv_b64 = (body or {}).get("csv_base64")
+            mode = ((body or {}).get("mode") or "merge").strip().lower()
+            if not csv_b64:
+                return resp(event, 400, {"ok": False, "error": "csv_base64 requerido"})
+
+            try:
+                raw = decode_base64_field(csv_b64)
+            except Exception:
+                return resp(event, 400, {"ok": False, "error": "csv_base64 inválido"})
+
+            text = raw.decode("utf-8-sig", errors="ignore")
+            result = process_csv_import(email, text, mode)
+            return resp(event, 200, {"ok": True, **result})
+
+        if seg[:3] == ["tenant", "export", "inventario"] and method == "GET":
+            result = export_inventario_csv(email)
+            return resp(event, 200, {"ok": True, **result})
+
+        if seg[:3] == ["tenant", "export", "ventas"] and method == "GET":
+            start_date = q.get("start_date")
+            end_date = q.get("end_date")
+            result = export_ventas_csv(email, start_date, end_date)
+            return resp(event, 200, {"ok": True, **result})
+
+        # ----------------- CIERRES -----------------
+        if seg[:3] == ["tenant", "cierre", "diario"] and method == "POST":
+            fecha = ((body or {}).get("fecha") or today_ymd_utc()).strip()
+            ventas = ventas_load(email)["items"]
+            inv = inv_load(email)["items"]
+
+            total = 0
+            boletas = 0
+            por_medio = {}
+            top_prod = {}
+            top_vend = {}
+
+            for v in ventas:
+                if v.get("estado") != "confirmada":
+                    continue
+                dtv = parse_iso(v.get("fecha")) or datetime.now(timezone.utc)
+                if dtv.strftime("%Y-%m-%d") != fecha:
+                    continue
+                boletas += 1
+                tot = as_float((v.get("totales") or {}).get("total"), 0)
+                total += tot
+                mp = (v.get("medio_pago") or "efectivo").lower()
+                por_medio[mp] = por_medio.get(mp, 0) + tot
+                vend = v.get("vendedor_nombre") or "Sin vendedor"
+                top_vend[vend] = top_vend.get(vend, 0) + tot
+                for ln in (v.get("lineas") or []):
+                    sku = ln.get("sku")
+                    top_prod[sku] = top_prod.get(sku, 0) + as_float(ln.get("subtotal"), 0)
+
+            ticket = int(total / boletas) if boletas else 0
+            crit = 0
+            for p in inv:
+                if not p.get("activo", True):
+                    continue
+                st = as_int(p.get("stock"), 0)
+                mn = as_int(p.get("stock_minimo"), 0)
+                if mn > 0 and st <= mn:
+                    crit += 1
+
+            cierre = {
+                "cierre_id": f"C-{fecha}",
+                "fecha": fecha,
+                "created_at": now_iso(),
+                "resumen": {
+                    "total_ventas": total,
+                    "boletas": boletas,
+                    "ticket_promedio": ticket,
+                    "stock_critico": crit,
+                },
+                "por_medio_pago": por_medio,
+                "top_productos": sorted(
+                    [{"sku": k, "monto": v} for k, v in top_prod.items()],
+                    key=lambda x: x["monto"], reverse=True
+                )[:10],
+                "top_vendedores": sorted(
+                    [{"vendedor": k, "ventas": v} for k, v in top_vend.items()],
+                    key=lambda x: x["ventas"], reverse=True
+                )[:10],
+            }
+
+            cierres = cierres_load(email)
+            cierres["items"].append(cierre)
+            cierres_save(email, cierres)
+
+            kpi = calc_kpis(email)
+            kpi_cache_save(email, kpi)
+
+            return resp(event, 200, {"ok": True, "cierre": cierre})
+
+        if seg[:3] == ["tenant", "cierre", "caja"] and method == "POST":
+            fecha = ((body or {}).get("fecha") or today_ymd_utc()).strip()
+            efectivo_contado = as_float((body or {}).get("efectivo_contado"), 0)
+            observacion = (body or {}).get("observacion") or ""
+
+            ventas = ventas_load(email)["items"]
+            efectivo_esperado = 0
+            por_medio = {}
+
+            for v in ventas:
+                if v.get("estado") != "confirmada":
+                    continue
+                dtv = parse_iso(v.get("fecha")) or datetime.now(timezone.utc)
+                if dtv.strftime("%Y-%m-%d") != fecha:
+                    continue
+                mp = (v.get("medio_pago") or "efectivo").lower()
+                tot = as_float((v.get("totales") or {}).get("total"), 0)
+                por_medio[mp] = por_medio.get(mp, 0) + tot
+                if mp == "efectivo":
+                    efectivo_esperado += tot
+
+            diff = efectivo_contado - efectivo_esperado
+            caja_obj = {
+                "caja_id": f"CAJA-{fecha}",
+                "fecha": fecha,
+                "created_at": now_iso(),
+                "por_medio_pago": por_medio,
+                "efectivo_esperado": efectivo_esperado,
+                "efectivo_contado": efectivo_contado,
+                "diferencia": diff,
+                "observacion": observacion,
+            }
+
+            caja = caja_load(email)
+            caja["items"].append(caja_obj)
+            caja_save(email, caja)
+            return resp(event, 200, {"ok": True, "caja": caja_obj})
+
+        # ----------------- SETTINGS -----------------
+        if seg[:2] == ["tenant", "settings"] and len(seg) == 2:
+            if method == "GET":
+                settings = settings_load(email)
+                return resp(event, 200, {"ok": True, "settings": settings})
+            
+            if method == "POST":
+                settings = settings_load(email)
+                new_data = body.get("data") or {}
+                settings["data"] = {**settings.get("data", {}), **new_data}
+                settings_save(email, settings)
+                return resp(event, 200, {"ok": True, "settings": settings})
+
+        # ----------------- PRINT -----------------
+        if seg[:3] == ["tenant", "print", "boleta"] and len(seg) == 4 and method == "GET":
+            venta_id = seg[3]
+            venta = find_venta(email, venta_id)
+            if not venta:
+                return resp(event, 404, {"ok": False, "error": "Venta no existe"})
+            html = render_boleta_html(tenant, venta)
+            return resp(event, 200, html, content_type="text/html")
+
+        # ----------------- UPLOAD LOGO -----------------
+        if seg[:3] == ["tenant", "upload", "logo"] and method == "POST":
+            img = (body or {}).get("imagen_base64")
+            if not img:
+                return resp(event, 400, {"ok": False, "error": "imagen_base64 requerida"})
+            
+            raw = decode_base64_field(img)
+            ctype, ext = detect_image_type(raw)
+            abs_key = f"{tenant_base(email)}images/tenants/logo.{ext}"
+            s3_put_bytes(abs_key, raw, ctype)
+            
+            # Actualizar tenant con referencia al logo
+            tenant["logo_key"] = f"images/tenants/logo.{ext}"
+            s3_put_json(f"{tenant_base(email)}tenant.json", tenant)
+            
+            return resp(event, 200, {
+                "ok": True,
+                "key": f"images/tenants/logo.{ext}",
+                "public_url": s3_url_for_key(abs_key),
+                "presign_url": s3_presign_get(abs_key)
+            })
+
+        # ----------------- BULK IMAGE UPLOAD -----------------
+        if seg[:3] == ["tenant", "upload", "bulk"] and method == "POST":
+            images = body.get("images", [])
+            if not images:
+                return resp(event, 400, {"ok": False, "error": "No hay imágenes para subir"})
+            
+            results = []
+            for img_data in images:
+                try:
+                    sku = img_data.get("sku")
+                    imagen_b64 = img_data.get("imagen_base64")
+                    
+                    if not sku or not imagen_b64:
+                        results.append({"sku": sku, "status": "error", "error": "Datos incompletos"})
+                        continue
+                    
+                    # Verificar que el producto existe
+                    prod = get_product_by_sku(email, sku)
+                    if not prod:
+                        results.append({"sku": sku, "status": "error", "error": "Producto no existe"})
+                        continue
+                    
+                    # Subir imagen
+                    abs_key_base = f"{tenant_base(email)}images/products/{safe_sku(sku)}"
+                    raw = decode_base64_field(imagen_b64)
+                    ctype, ext = detect_image_type(raw)
+                    abs_key = abs_key_base + f".{ext}"
+                    s3_put_bytes(abs_key, raw, ctype)
+                    
+                    # Actualizar producto
+                    upsert_producto(email, {"sku": sku, "imagen_key": f"images/products/{sku}.{ext}"})
+                    
+                    results.append({
+                        "sku": sku,
+                        "status": "success",
+                        "key": f"images/products/{sku}.{ext}",
+                        "url": s3_url_for_key(abs_key)
+                    })
+                    
+                except Exception as e:
+                    results.append({"sku": img_data.get("sku"), "status": "error", "error": str(e)})
+            
+            return resp(event, 200, {"ok": True, "results": results})
+
+        # ----------------- VENDEDORES -----------------
+        if seg[:2] == ["tenant", "vendedores"] and len(seg) == 2 and method == "GET":
+            # Esto ya lo maneja la IA de vendedores
+            analisis = ia_seller_analysis(email)
+            return resp(event, 200, {"ok": True, "analisis": analisis})
+
+        # ----------------- CLIENTES -----------------
+        if seg[:2] == ["tenant", "clientes"] and len(seg) == 2:
+            if method == "GET":
+                return resp(event, 200, {"ok": True, "clientes": clientes_load(email)})
+            if method == "POST":
+                obj = clientes_load(email)
+                item = dict(body or {})
+                cid = item.get("cliente_id") or item.get("id") or f"CL-{uuid.uuid4().hex[:8]}"
+                item["cliente_id"] = cid
+                item.setdefault("created_at", now_iso())
+                item["updated_at"] = now_iso()
+                obj["items"].append(item)
+                clientes_save(email, obj)
+                return resp(event, 200, {"ok": True, "cliente": item})
+
+        return resp(event, 404, {"ok": False, "error": "Ruta tenant no encontrada"})
+
+    # -------------------------
+    # PUBLIC ENDPOINTS
+    # -------------------------
+    # GET /public/image/{email}/{sku}
+    if seg[:3] == ["public", "image", "product"] and len(seg) == 5:
+        tenant_email = seg[3]
+        sku = seg[4]
+        
+        # Buscar imagen del producto
+        inv = inv_load(tenant_email)
+        for p in inv["items"]:
+            if (p.get("sku") or "").strip() == sku:
+                ik = p.get("imagen_key")
+                if ik:
+                    abs_key = f"{tenant_base(tenant_email)}{ik}" if not str(ik).startswith(PREFIX) else ik
+                    try:
+                        # Redirigir a S3
+                        presigned_url = s3_presign_get(abs_key, expires=3600)
+                        return {
+                            "statusCode": 302,
+                            "headers": {
+                                "Location": presigned_url,
+                                "Access-Control-Allow-Origin": "*"
+                            }
+                        }
+                    except:
+                        pass
+        
+        # Si no hay imagen, devolver placeholder
+        placeholder = "https://osoft-premium-data.s3.amazonaws.com/premium/placeholder.png"
+        return {
+            "statusCode": 302,
+            "headers": {
+                "Location": placeholder,
+                "Access-Control-Allow-Origin": "*"
+            }
+        }
+
+    # -------------------------
+    # DEFAULT
+    # -------------------------
+    return resp(event, 404, {"ok": False, "error": "Ruta no encontrada"})
+
+# ============================================================
+# LAMBDA HANDLER
+# ============================================================
+def lambda_handler(event, context):
+    try:
+        return route(event)
+    except ValueError as e:
+        return resp(event, 400, {"ok": False, "error": str(e)})
+    except ClientError as e:
+        return resp(event, 500, {"ok": False, "error": "AWS ClientError", "detail": str(e)})
+    except Exception as e:
+        import traceback
+        return resp(event, 500, {"ok": False, "error": "Error interno", "detail": str(e), "traceback": traceback.format_exc()})

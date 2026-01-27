@@ -1,0 +1,57 @@
+openapi: "3.0.1"
+info:
+  title: "api-osoft-premium"
+  version: "2026-01-19 18:52:53UTC"
+servers:
+- url: "https://max39trol0.execute-api.us-east-2.amazonaws.com/{basePath}"
+  variables:
+    basePath:
+      default: "prod"
+paths:
+  /{proxy+}:
+    parameters:
+    - name: "proxy+"
+      in: "path"
+      description: "Generated path parameter for proxy+"
+      required: true
+      schema:
+        type: "string"
+    x-amazon-apigateway-any-method:
+      responses:
+        default:
+          description: "Default response for ANY /{proxy+}"
+      x-amazon-apigateway-integration:
+        payloadFormatVersion: "2.0"
+        type: "aws_proxy"
+        httpMethod: "POST"
+        uri: "arn:aws:apigateway:us-east-2:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-2:073467290773:function:OsoftPremiumHandler/invocations"
+        connectionType: "INTERNET"
+x-amazon-apigateway-cors:
+  allowMethods:
+  - "DELETE"
+  - "GET"
+  - "OPTIONS"
+  - "PATCH"
+  - "POST"
+  allowHeaders:
+  - "accept"
+  - "authorization"
+  - "content-type"
+  - "origin"
+  - "x-requested-with"
+  - "x-user"
+  - "x-pass"
+  - "x-role"
+  - "x-tenant"
+  - "x-tenant-email"
+  - "x-tenant-token"
+  - "x-admin-token"
+  - "x-seller"
+  - "x-api-key"
+  - "x-amz-date"
+  - "x-amz-security-token"
+  maxAge: 86400
+  allowCredentials: false
+  allowOrigins:
+  - "*"
+x-amazon-apigateway-importexport-version: "1.0"

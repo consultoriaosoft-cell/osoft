@@ -1,0 +1,31 @@
+﻿DOCUMENTACION BASICA
+
+1. FRONTEND
+- Archivo: osoft_premium.html
+- Contiene: Login, panel tenant, POS vendedor, IA, ventas, inventario, catálogo, boletas, configuraciones.
+- Debe apuntar al API Gateway correcto (prod).
+
+2. BACKEND (AWS LAMBDA)
+- Archivo: lamdaosoft_vendedores_import.txt
+- Endpoints principales:
+  - /auth/login
+  - /tenant/dashboard
+  - /tenant/inventario (GET/POST/PATCH/DELETE)
+  - /tenant/ventas (GET)
+  - /tenant/print/boleta/{id}
+  - /tenant/vendedores/*
+  - /seller/login
+  - /seller/sales/batch
+  - /seller/boletas
+  - /tenant/export/all
+  - /tenant/inventario/clean
+
+3. S3
+- Guarda inventario, ventas y configuraciones por tenant.
+- Imágenes en: premium/tenants/{email}/images/
+
+4. DESPLIEGUE RAPIDO
+- Subir Lambda con handler `lambda_handler`.
+- API Gateway proxy ANY /{proxy+}.
+- CORS habilitado.
+
